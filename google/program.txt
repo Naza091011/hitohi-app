@@ -1,0 +1,325 @@
+/**
+ * ひとひ — 予定と記録の保管場所
+ *
+ * あなたのGoogleアカウントの中だけで動く、小さなプログラムです。
+ *   記録 … マイドライブの「ひとひ」フォルダーにある、スプレッドシート「ひとひの記録」
+ *   写真 … 同じフォルダーの中の「写真」
+ *   予定 … あなたのGoogleカレンダー
+ *
+ * 合言葉（まん中あたりの KEY）を持っている画面だけが、ここを通して読み書きできます。
+ * 合言葉が入っているので、このプログラムをほかの人に見せないでください。
+ */
+
+/** 画面の側が、古いプログラムかどうかを見分けるための番号 */
+const VERSION = 1;
+
+/** うまくつながらないときに、上の「実行」で動かす。足りない許可を求めてから、どこまで使えるかを書き出す */
+function 確かめる() {
+  if (ScriptApp.requireAllScopes) ScriptApp.requireAllScopes(ScriptApp.AuthMode.FULL);
+  console.log(JSON.stringify(JOBS_.hello({}), null, 2));
+}
+
+function doGet() {
+  return ContentService.createTextOutput('ここは「ひとひ」の保管場所です。このページは閉じて、ひとひの画面に戻ってください。');
+}
+
+function doPost(e) {
+  let asked = null;
+  try {
+    asked = JSON.parse(e.postData.contents);
+  } catch (x) {
+    // 読めないものは、合言葉が違うときと同じに扱う
+  }
+  if (!isMine_(asked)) return answer_({ version: VERSION, error: { code: 'key', message: '合言葉が違います' } });
+  const lists = tried_(() => lists_(asked.calls.filter((call) => call.do === 'events')));
+  const results = asked.calls.map((call) => {
+    if (call.do === 'events') return lists.error ? lists : lists.ok.shift();
+    return tried_(() => {
+      const job = JOBS_[call.do];
+      if (!job) throw fail_('unknown_job', String(call.do));
+      return job(call);
+    });
+  });
+  return answer_({ version: VERSION, results });
+}
+
+function tried_(job) {
+  try {
+    return { ok: job() };
+  } catch (x) {
+    return { error: why_(x) };
+  }
+}
+
+const answer_ = (body) => ContentService.createTextOutput(JSON.stringify(body)).setMimeType(ContentService.MimeType.JSON);
+const digest_ = (text) => Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8).join();
+const isObject_ = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isMine_ = (asked) => isObject_(asked) && typeof asked.key === 'string' && Array.isArray(asked.calls) && KEY.length >= 32 && digest_(asked.key) === digest_(KEY);
+
+const fail_ = (code, message) => Object.assign(new Error(message || code), { hitohi: code });
+/** 失敗のわけ。status と reason は、Googleが返した番号と理由 */
+function why_(x) {
+  const details = x.details || {};
+  const first = (details.errors || [])[0] || {};
+  return { code: x.hitohi || 'google', status: details.code, reason: first.reason, message: String(x.message || x).slice(0, 400) };
+}
+
+/** 同時に来た書き込みを、1つずつ順番に通す */
+function alone_(job) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) throw fail_('busy', 'ほかの書き込みが終わるのを待っています');
+  try {
+    return job();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+const JOBS_ = {
+  /** つながったかどうかと、許可がそろっているか */
+  hello: () => {
+    const book = tried_(() => index_(places_().book).rows.size);
+    const calendar = tried_(() => Calendar.CalendarList.list({ maxResults: 1 }));
+    const photos = tried_(() => download_('about', { fields: 'kind' }));
+    return { rows: book.ok || 0, book: book.error || null, calendar: calendar.error || null, photos: photos.error || null };
+  },
+
+  /**
+   * 記録をそろえる。writes を書いてから、版が since より新しいものを返す。
+   * 書いた人がすでに中身を知っているものは、中身を省いて版だけを返す。
+   * all は、全部の記録の版もほしいとき。paths は、版に関係なく中身がほしいもの
+   */
+  sync: ({ since, writes, all, paths }) => {
+    const book = places_().book;
+    const read = (index, saved) => {
+      const wanted = new Set(paths || []);
+      const fresh = Array.from(index.rows.keys()).filter((path) => index.rows.get(path).rev > (since || 0) || wanted.has(path));
+      const quiet = (path) => saved.known.has(path) && !wanted.has(path);
+      const texts = read_(book, index, fresh.filter((path) => !quiet(path) && !saved.texts.has(path)));
+      const rows = fresh.map((path) => Object.assign({ path: path, rev: index.rows.get(path).rev }, quiet(path) ? {} : { text: saved.texts.has(path) ? saved.texts.get(path) : texts.get(path) }));
+      const revs = {};
+      if (all) index.rows.forEach((x, path) => (revs[path] = x.rev));
+      return Object.assign({ rev: index.rev, rows: rows, done: saved.done }, all ? { all: revs } : {});
+    };
+    if (!writes || writes.length === 0) return read(index_(book), { texts: new Map(), known: new Set(), done: [] });
+    return alone_(() => {
+      const index = index_(book);
+      return read(index, save_(book, index, writes));
+    });
+  },
+
+  /** 予定の書き込みと、カレンダーの一覧。予定の一覧は、下の lists_ */
+  calendar: ({ method, calendarId, eventId, body, options }) => {
+    const more = options || {};
+    switch (method) {
+      case 'calendars':
+        return Calendar.CalendarList.list(more);
+      case 'insert':
+        return Calendar.Events.insert(body, calendarId, more);
+      case 'change':
+        return Calendar.Events.update(Object.assign(Calendar.Events.get(calendarId, eventId), body), calendarId, eventId, more);
+      case 'remove':
+        Calendar.Events.remove(calendarId, eventId, more);
+        return {};
+    }
+    throw fail_('unknown_job', String(method));
+  },
+
+  savePhoto: ({ name, type, data }) => {
+    if (!/^image\/(jpeg|png|webp)$/.test(type)) throw fail_('unsupported_type', 'この形式の写真は保存できません');
+    const file = Utilities.newBlob(Utilities.base64Decode(data), type, name);
+    return { id: Drive.Files.create({ name: name, parents: [places_().photos] }, file).id };
+  },
+  loadPhoto: ({ id }) => {
+    const r = download_('files/' + encodeURIComponent(id), { alt: 'media' });
+    return { type: r.getBlob().getContentType(), data: Utilities.base64Encode(r.getContent()) };
+  },
+  /** すぐには消さず、ドライブのゴミ箱に入れる。30日のあいだは戻せる */
+  dropPhoto: ({ id }) => {
+    Drive.Files.update({ trashed: true }, id);
+    return {};
+  },
+};
+
+/** 合言葉。画面の写しに写りこまないように、上からも下からも離して置く */
+const KEY = '__KEY__';
+
+/** Googleに直接聞くときの形。自分の許可で聞く */
+const request_ = (path, query) => ({
+  url: 'https://www.googleapis.com/' + path + '?' + Object.keys(query).map((k) => k + '=' + encodeURIComponent(query[k])).join('&'),
+  headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+  muteHttpExceptions: true,
+});
+
+/** 断られたときは、Calendar や Drive の部品が投げるのと同じ形にする */
+function checked_(r) {
+  const status = r.getResponseCode();
+  if (status === 200) return r;
+  let found = {};
+  try {
+    found = JSON.parse(r.getContentText()).error || {};
+  } catch (x) {
+    // 説明のページが返ってきたときは、番号だけを伝える
+  }
+  throw Object.assign(new Error(found.message || 'HTTP ' + status), { details: { code: status, errors: found.errors } });
+}
+
+/** ドライブから、そのままの中身を受け取る */
+function download_(path, query) {
+  const { url, ...rest } = request_('drive/v3/' + path, query);
+  return checked_(UrlFetchApp.fetch(url, rest));
+}
+
+/** 予定の一覧。カレンダーが多くても待たせないように、まとめて同時に聞く。last は、いちばん新しいものだけを新しい順にほしいときの数 */
+function lists_(calls) {
+  if (calls.length === 0) return [];
+  const ask = (call, more) => request_('calendar/v3/calendars/' + encodeURIComponent(call.calendarId) + '/events', Object.assign({}, call.options, more));
+  return UrlFetchApp.fetchAll(calls.map((call) => ask(call))).map((r, i) =>
+    tried_(() => {
+      const { last } = calls[i];
+      let page = JSON.parse(checked_(r).getContentText());
+      if (!last) return page;
+      let items = page.items || [];
+      while (page.nextPageToken) {
+        const { url, ...rest } = ask(calls[i], { pageToken: page.nextPageToken });
+        page = JSON.parse(checked_(UrlFetchApp.fetch(url, rest)).getContentText());
+        items = items.concat(page.items || []);
+      }
+      return { accessRole: page.accessRole, items: items.slice(-last).reverse() };
+    })
+  );
+}
+
+// ---- 置き場所 ----
+
+/** 最初の1回だけ作り、idを覚えておく */
+function places_() {
+  const box = PropertiesService.getScriptProperties();
+  const known = box.getProperties();
+  if (known.ready) return known;
+  return alone_(() => {
+    const once = (name, make) => {
+      const made = box.getProperty(name) || make();
+      box.setProperty(name, made);
+      return made;
+    };
+    const make = (name, kind, parents) => Drive.Files.create(Object.assign({ name: name, mimeType: 'application/vnd.google-apps.' + kind }, parents ? { parents: parents } : {})).id;
+    const home = once('home', () => make('ひとひ', 'folder'));
+    const photos = once('photos', () => make('写真', 'folder', [home]));
+    const book = once('book', () => make('ひとひの記録', 'spreadsheet', [home]));
+    once('ready', () => {
+      const sheetId = Sheets.Spreadsheets.get(book, { fields: 'sheets.properties.sheetId' }).sheets[0].properties.sheetId;
+      const grid = { rowCount: ROWS, columnCount: WIDTH, frozenRowCount: 1 };
+      const requests = [{ updateSheetProperties: { properties: { sheetId: sheetId, title: TAB, gridProperties: grid }, fields: 'title,gridProperties.rowCount,gridProperties.columnCount,gridProperties.frozenRowCount' } }];
+      Sheets.Spreadsheets.batchUpdate({ requests: requests }, book);
+      Sheets.Spreadsheets.Values.update({ values: [['名前', '版', '書いた時刻', '中身（ひとひが使います。ここは直さないでください）']] }, book, "'" + TAB + "'!A1:D1", { valueInputOption: 'RAW' });
+      return 'yes';
+    });
+    return { home: home, photos: photos, book: book, ready: 'yes' };
+  });
+}
+
+// ---- 記録 ----
+
+const TAB = '記録';
+const ROWS = 10000;
+/** 名前・版・時刻の3列と、中身を分けて入れる23列 */
+const WIDTH = 26;
+const LAST = 'Z';
+/** 1つのセルに入る文字は50,000まで */
+const PIECE = 45000;
+const PATH = /^[a-z]{1,20}\/[\w-]{1,60}$/;
+
+/** 記録の名前と、行と版 */
+function index_(book) {
+  const values = Sheets.Spreadsheets.Values.get(book, "'" + TAB + "'!A2:B", { valueRenderOption: 'UNFORMATTED_VALUE' }).values || [];
+  const rows = new Map();
+  let rev = 0;
+  values.forEach((cells, i) => {
+    const path = cells[0];
+    if (!path) return;
+    const old = rows.get(path);
+    const found = { row: i + 2, rev: Number(cells[1]) || 0 };
+    rev = Math.max(rev, found.rev);
+    if (!old || old.rev < found.rev) rows.set(path, found);
+  });
+  return { rows: rows, rev: rev, end: values.length + 2 };
+}
+
+/** セルに入れる形。前後の | は、頭やおしりの文字が変わっていないかを確かめる印 */
+function cut_(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i += PIECE) out.push('|' + text.slice(i, i + PIECE) + '|');
+  return out;
+}
+function join_(path, cells) {
+  const pieces = cells.filter((x) => x !== '' && x != null).map(String);
+  if (pieces.length === 0 || pieces.some((x) => x.length < 2 || x[0] !== '|' || x[x.length - 1] !== '|')) throw fail_('broken', '「' + path + '」の中身が読めません');
+  return pieces.map((x) => x.slice(1, -1)).join('');
+}
+
+/** 中身を、名前 → JSONの文字 にして返す */
+function read_(book, index, paths) {
+  const out = new Map();
+  if (paths.length === 0) return out;
+  const get = { valueRenderOption: 'UNFORMATTED_VALUE' };
+  const rowOf = (path) => index.rows.get(path).row;
+  if (paths.length > 40) {
+    const all = Sheets.Spreadsheets.Values.get(book, "'" + TAB + "'!D2:" + LAST, get).values || [];
+    paths.forEach((path) => out.set(path, join_(path, all[rowOf(path) - 2] || [])));
+    return out;
+  }
+  const ranges = paths.map((path) => "'" + TAB + "'!D" + rowOf(path) + ':' + LAST + rowOf(path));
+  const found = Sheets.Spreadsheets.Values.batchGet(book, Object.assign({ ranges: ranges }, get)).valueRanges;
+  paths.forEach((path, i) => out.set(path, join_(path, (found[i].values || [])[0] || [])));
+  return out;
+}
+
+/** 差を重ねる。入れ子は混ぜ、配列と値は置きかえ、null は消す */
+function mix_(base, patch) {
+  const out = Object.assign({}, base);
+  Object.keys(patch).forEach((k) => {
+    const v = patch[k];
+    if (v === null) delete out[k];
+    else out[k] = isObject_(v) ? mix_(isObject_(out[k]) ? out[k] : {}, v) : v;
+  });
+  return out;
+}
+
+/** 絵文字などが、セルの境目で半分に割れないようにする */
+const plain_ = (body) => JSON.stringify(body).replace(/[\ud800-\udfff\u2028\u2029]/g, (c) => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));
+
+/**
+ * まとめて書く。1つの書き込みは { path, body, base }。base は、書いた人が知っている版（なければ0）。
+ * もうある記録には body を重ね、なければ作る。あるはずの記録がなければ、作らずに知らせる
+ */
+function save_(book, index, writes) {
+  const texts = read_(book, index, Array.from(new Set(writes.map((w) => w.path).filter((path) => index.rows.has(path)))));
+  const changed = new Set();
+  /** 書いた人が、書いたあとの中身を知っているもの */
+  const known = new Set();
+  const done = writes.map((w) => {
+    const now = index.rows.get(w.path);
+    if (!PATH.test(w.path) || !isObject_(w.body)) return { path: w.path, code: 'wrong' };
+    if (w.base && !now) return { path: w.path, code: 'missing' };
+    const text = plain_(mix_(texts.has(w.path) ? JSON.parse(texts.get(w.path)) : {}, w.body));
+    if (text.length > PIECE * (WIDTH - 3)) return { path: w.path, code: 'too_big' };
+    if ((now ? now.rev : 0) === (w.base || 0)) known.add(w.path);
+    texts.set(w.path, text);
+    changed.add(w.path);
+    return { path: w.path };
+  });
+  const time = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss');
+  const data = Array.from(changed).map((path) => {
+    const old = index.rows.get(path);
+    const row = old ? old.row : index.end++;
+    if (row > ROWS) throw fail_('full', '記録の行がいっぱいです');
+    index.rev += 1;
+    index.rows.set(path, { row: row, rev: index.rev });
+    const cells = [path, index.rev, time].concat(cut_(texts.get(path)));
+    while (cells.length < WIDTH) cells.push('');
+    return { range: "'" + TAB + "'!A" + row + ':' + LAST + row, values: [cells] };
+  });
+  if (data.length > 0) Sheets.Spreadsheets.Values.batchUpdate({ valueInputOption: 'RAW', data: data }, book);
+  return { texts: texts, known: known, done: done };
+}

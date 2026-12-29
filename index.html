@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ひとひ</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="format-detection" content="telephone=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ひとひ">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<style>
+:root { color-scheme: dark; }
+html { height: 100%; background: #000; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; background: #000; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+#root { display: flex; height: 100%; flex: 1; }
+a, button, [role=button], [role=tab], [role=checkbox], [role=switch] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+:focus-visible { outline: 2px solid #F2EFEF; outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible { outline-offset: -2px; }
+
+body { position: fixed; inset: 0; height: auto; }
+#root { height: 100dvh; }
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html, body { height: 100vh; overflow: hidden; }
+  body { position: static; }
+  @media (orientation: portrait) { html, body { height: min(100vh, 100dvh + env(safe-area-inset-top, 0px) * 10); } }
+}
+</style>
+</head>
+<body>
+<noscript>このページを使うには、JavaScriptをオンにしてください。</noscript>
+<div id="root"></div>
+<script src="app.3d6f461b7094.js" defer></script>
+</body>
+</html>
