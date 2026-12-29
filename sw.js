@@ -2,11 +2,11 @@
  * 圏外でも開けるように、ページの部品を端末に置いておく。予定や記録は、ここでは扱わない。
  * 版と、置いておくファイルの名前は、組み立てるときに scripts/web.py が書き込む。
  */
-const APP = 'hitohi-74226f485979';
+const APP = 'hitohi-59f087b2e6ff';
 /** 町名と駅名。地方ごとに、使った分だけを置く */
 const GEO = 'hitohi-geo-cd2bbb4b46a7';
 /** はじめのものは、画面のプログラム */
-const FILES = ["app.3d6f461b7094.js", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
+const FILES = ["app.2e02ef0eec56.js", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 const PAGE = './';
 const HOME = new URL(self.registration.scope).pathname;
 /** 同じ github.io に置いたほかのアプリの分も一覧に出てくるので、名前で見分ける */
@@ -60,4 +60,19 @@ self.addEventListener('fetch', (event) => {
     if (name === '' || name === 'index.html') event.respondWith(kept(APP, PAGE).then((hit) => hit ?? fetch(request)));
   } else if (name.startsWith('geo/')) event.respondWith(geo(request));
   else if (FILES.includes(name)) event.respondWith(kept(APP, name).then((hit) => hit ?? fetch(request)));
+});
+
+// 休憩の終わりの知らせ。何も出さずに受け取ると、次から届かなくなるので、いつも出す
+self.addEventListener('push', (event) => {
+  event.waitUntil(self.registration.showNotification('休憩が終わりました', { body: '押すと、勉強を始める画面が開きます', tag: 'hitohi-rest', icon: 'icon-192.png' }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((pages) => {
+      const open = pages.find((page) => new URL(page.url).pathname.startsWith(HOME));
+      return open ? open.focus() : self.clients.openWindow(HOME);
+    })
+  );
 });

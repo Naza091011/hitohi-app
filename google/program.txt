@@ -8,10 +8,13 @@
  *
  * 合言葉（まん中あたりの KEY）を持っている画面だけが、ここを通して読み書きできます。
  * 合言葉が入っているので、このプログラムをほかの人に見せないでください。
+ *
+ * iPhoneの「ショートカット」には、合言葉から作った別の鍵を渡します。
+ * その鍵でできるのは、いま計測中かを聞くことと、時刻・場所・写真を届けることだけです。
  */
 
 /** 画面の側が、古いプログラムかどうかを見分けるための番号 */
-const VERSION = 1;
+const VERSION = 2;
 
 /** うまくつながらないときに、上の「実行」で動かす。足りない許可を求めてから、どこまで使えるかを書き出す */
 function 確かめる() {
@@ -19,11 +22,16 @@ function 確かめる() {
   console.log(JSON.stringify(JOBS_.hello({}), null, 2));
 }
 
-function doGet() {
-  return ContentService.createTextOutput('ここは「ひとひ」の保管場所です。このページは閉じて、ひとひの画面に戻ってください。');
+const words_ = (text) => ContentService.createTextOutput(text);
+
+function doGet(e) {
+  const asked = (e && e.parameter) || {};
+  if (!isPhone_(asked.p)) return words_('ここは「ひとひ」の保管場所です。このページは閉じて、ひとひの画面に戻ってください。');
+  return words_(asked.wait ? wait_(Number(asked.wait)) : knock_(asked.at));
 }
 
 function doPost(e) {
+  if (e.parameter && isPhone_(e.parameter.p)) return words_(receive_(e));
   let asked = null;
   try {
     asked = JSON.parse(e.postData.contents);
@@ -55,6 +63,9 @@ const answer_ = (body) => ContentService.createTextOutput(JSON.stringify(body)).
 const digest_ = (text) => Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8).join();
 const isObject_ = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isMine_ = (asked) => isObject_(asked) && typeof asked.key === 'string' && Array.isArray(asked.calls) && KEY.length >= 32 && digest_(asked.key) === digest_(KEY);
+/** iPhoneの「ショートカット」に渡す鍵。ここから合言葉は求められない */
+const phoneKey_ = () => Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, KEY + ':phone', Utilities.Charset.UTF_8)).slice(0, 24);
+const isPhone_ = (p) => typeof p === 'string' && KEY.length >= 32 && digest_(p) === digest_(phoneKey_());
 
 const fail_ = (code, message) => Object.assign(new Error(message || code), { hitohi: code });
 /** 失敗のわけ。status と reason は、Googleが返した番号と理由 */
@@ -90,7 +101,8 @@ const JOBS_ = {
    * all は、全部の記録の版もほしいとき。paths は、版に関係なく中身がほしいもの
    */
   sync: ({ since, writes, all, paths }) => {
-    const book = places_().book;
+    const { book, notes } = places_();
+    const mine = writes || [];
     const read = (index, saved) => {
       const wanted = new Set(paths || []);
       const fresh = Array.from(index.rows.keys()).filter((path) => index.rows.get(path).rev > (since || 0) || wanted.has(path));
@@ -101,10 +113,10 @@ const JOBS_ = {
       if (all) index.rows.forEach((x, path) => (revs[path] = x.rev));
       return Object.assign({ rev: index.rev, rows: rows, done: saved.done }, all ? { all: revs } : {});
     };
-    if (!writes || writes.length === 0) return read(index_(book), { texts: new Map(), known: new Set(), done: [] });
+    if (!notes && mine.length === 0) return read(index_(book), { texts: new Map(), known: new Set(), done: [] });
     return alone_(() => {
       const index = index_(book);
-      return read(index, save_(book, index, writes));
+      return read(index, file_(book, index, mine));
     });
   },
 
@@ -138,6 +150,14 @@ const JOBS_ = {
   dropPhoto: ({ id }) => {
     Drive.Files.update({ trashed: true }, id);
     return {};
+  },
+
+  /** 休憩が終わる時刻に知らせる。posts は知らせる先、self は、このプログラムのアドレス。test は、休憩中でなくても知らせてみるとき。画面は、返事を待たずに閉じてよい */
+  bell: ({ until, self, posts, test }) => {
+    if (!(until - Date.now() < 2 * HOUR) || !Array.isArray(posts)) throw fail_('wrong', '休憩の長さがおかしいようです');
+    if (test) return { codes: ring_(posts) };
+    PropertiesService.getScriptProperties().setProperty('bell', JSON.stringify({ until: until, self: self, posts: posts }));
+    return { said: wait_(until) };
   },
 };
 
@@ -309,7 +329,7 @@ function save_(book, index, writes) {
     changed.add(w.path);
     return { path: w.path };
   });
-  const time = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss');
+  const time = clock_(Date.now(), 'yyyy-MM-dd HH:mm:ss');
   const data = Array.from(changed).map((path) => {
     const old = index.rows.get(path);
     const row = old ? old.row : index.end++;
@@ -321,5 +341,171 @@ function save_(book, index, writes) {
     return { range: "'" + TAB + "'!A" + row + ':' + LAST + row, values: [cells] };
   });
   if (data.length > 0) Sheets.Spreadsheets.Values.batchUpdate({ valueInputOption: 'RAW', data: data }, book);
+  if (changed.has(STATE)) remember_(JSON.parse(texts.get(STATE)));
   return { texts: texts, known: known, done: done };
 }
+
+// ---- iPhoneの「ショートカット」から ----
+
+const HOUR = 3600 * 1000;
+const clock_ = (t, form) => Utilities.formatDate(new Date(t), 'Asia/Tokyo', form);
+
+/** 計測中かどうかが入っている記録 */
+const STATE = 'app/main';
+
+/** 計測中か休憩中かを、見張りがすぐ答えられる所に写しておく */
+function remember_({ timer, rest }) {
+  const box = PropertiesService.getScriptProperties();
+  const study = JSON.stringify({ on: timer ? timer.startedAt : 0, back: rest ? rest.until : 0 });
+  if (box.getProperty('study') !== study) box.setProperty('study', study);
+}
+
+/**
+ * 計測中か、休憩が終わったのに、まだ始めていないか。
+ * 止め忘れたまま、ずっと開けなくならないように、計測は6時間、休憩のあとは3時間で、とじるのをやめる
+ */
+function studying_(study) {
+  const { on, back } = JSON.parse(study || '{}');
+  const now = Date.now();
+  return Boolean((on && now < on + 6 * HOUR) || (back && now >= back && now < back + 3 * HOUR));
+}
+
+/** アプリを開いたときなどに呼ばれる。時刻と、あれば場所を書きとめて、そのアプリを開いていてよいかを答える */
+function knock_(at) {
+  const spot = /(-?\d{1,3}\.\d+)[^\d-]+(-?\d{1,3}\.\d+)/.exec(at || '');
+  tried_(() => note_([seconds_()].concat(spot ? spot.slice(1).map((x) => Number(x).toFixed(5)) : [])));
+  if (studying_(PropertiesService.getScriptProperties().getProperty('study'))) return 'とじる';
+  return at && !spot ? '場所の書き方が違うようです。緯度と経度を、カンマで区切って入れてください' : 'ひらく';
+}
+const seconds_ = () => Math.floor(Date.now() / 1000);
+
+/** 書きとめたものを読み書きするあいだ、ほかの知らせを待たせる。記録の書き込みとは、待たせ合わない */
+function pad_(job) {
+  const lock = LockService.getUserLock();
+  const held = lock.tryLock(5000);
+  const box = PropertiesService.getScriptProperties();
+  try {
+    const next = job(box.getProperty('notes') || '');
+    if (next) box.setProperty('notes', next);
+    else box.deleteProperty('notes');
+    return next;
+  } finally {
+    if (held) lock.releaseLock();
+  }
+}
+
+/** 届いたことを、すぐ書ける所に書きとめる。記録に移すのは、画面が記録をそろえるときか、たまりすぎたとき */
+function note_(cells) {
+  const notes = pad_((old) => (old.length > 8000 ? old.slice(old.indexOf(';', 1000) + 1) : old) + cells.join() + ';');
+  if (notes.length < 6000) return;
+  const { book } = places_();
+  alone_(() => file_(book, index_(book), []));
+}
+
+/** 書きとめたものを、日ごとの記録にする。時刻だけのもの、場所のあるもの、写真の3つがある */
+function days_(notes) {
+  const out = {};
+  notes.split(';').filter(Boolean).forEach((line) => {
+    const [at, ...rest] = line.split(',');
+    const day = new Date(Number(at) * 1000 + 9 * HOUR).toISOString().slice(0, 10);
+    const { marks, photos } = (out[day] = out[day] || { marks: {}, photos: {} });
+    if (rest[0] === 'photo') photos[rest[1]] = rest[2] ? { at: Number(at), t: Number(rest[2]) } : { at: Number(at) };
+    else marks[at] = rest.length === 2 ? rest.map(Number) : marks[at] || 1;
+  });
+  return Object.keys(out).map((day) => ({ path: 'phone/' + day, body: out[day] }));
+}
+
+/** 画面から届いた書き込みといっしょに、書きとめたものも記録に移す */
+function file_(book, index, writes) {
+  const notes = PropertiesService.getScriptProperties().getProperty('notes') || '';
+  const arrived = days_(notes);
+  const saved = save_(book, index, writes.concat(arrived));
+  // 書いた画面は、iPhoneから届いた分の中身を知らない
+  arrived.forEach(({ path }) => saved.known.delete(path));
+  if (notes) pad_((now) => (now.startsWith(notes) ? now.slice(notes.length) : now));
+  return { texts: saved.texts, known: saved.known, done: saved.done.slice(0, writes.length) };
+}
+
+/** 写真のはじめの文字（Base64）と、その形式 */
+const KINDS = { '/9j/': ['image/jpeg', '.jpg'], iVBOR: ['image/png', '.png'], UklGR: ['image/webp', '.webp'] };
+const kindOf_ = (data) => KINDS[Object.keys(KINDS).find((head) => data.startsWith(head))];
+/** 何枚かがつながって届いたときの切れ目。写真の途中の行を、切れ目と取り違えないようにする */
+const SEAM = /[\r\n]+(?=\/9j\/[24]|iVBOR|UklGR|20\d\d\D[^\r\n]{4,40}:\d\d)/;
+
+/** 「2026/12/29 14:03」「2026年12月29日 午後2:03」などの、撮った日時。読めなければ0 */
+function taken_(text) {
+  const m = /(20\d\d)\D{1,2}(\d{1,2})\D{1,2}(\d{1,2})\D+(\d{1,2}):(\d\d)/.exec(text);
+  if (!m) return 0;
+  const hour = (Number(m[4]) % 12) + (/午後|PM/i.test(text) || (Number(m[4]) >= 12 && !/午前|AM/i.test(text)) ? 12 : 0);
+  return Date.UTC(m[1], m[2] - 1, m[3], hour, m[5]) / 1000 - 9 * 3600;
+}
+/** 写真に書いてある、撮った日時。書き直した時刻も入っていることがあるので、いちばん早いものを使う */
+function stamped_(data) {
+  const head = Utilities.newBlob(Utilities.base64Decode(data.slice(0, 80000))).getDataAsString('ISO-8859-1');
+  const found = (head.match(/20\d\d:[01]\d:[0-3]\d [0-2]\d:[0-5]\d:[0-5]\d/g) || []).sort()[0];
+  if (!found) return 0;
+  const [y, mo, d, h, mi, s] = found.split(/\D/).map(Number);
+  return Date.UTC(y, mo - 1, d, h, mi, s) / 1000 - 9 * 3600;
+}
+
+/** 写真を受け取る。項目の名前は何でもよく、何枚かがまとめて届いてもよい。日時も届いていれば、同じ順番とみなす */
+function receive_(e) {
+  const text = (e.postData && e.postData.contents) || '';
+  let given = null;
+  try {
+    given = JSON.parse(text);
+  } catch (x) {
+    given = Object.assign({}, e.parameter, { p: '', text: text });
+  }
+  const lines = Object.values(isObject_(given) ? given : [given]).flatMap((x) => String(x).split(SEAM));
+  const photos = lines.map((x) => x.trim().replace(/^data:[^,]*,/, '').replace(/[\r\n]/g, '').replace(/ /g, '+')).filter(kindOf_);
+  const times = lines.filter((x) => x.length < 60).map(taken_).filter(Boolean);
+  if (photos.length === 0) return '写真を読めませんでした。「イメージを変換」でJPEGにしてから、Base64にして送ってください';
+  const box = PropertiesService.getScriptProperties();
+  const got = (box.getProperty('got') || '').split(' ').filter(Boolean);
+  let fresh = 0;
+  photos.forEach((data, i) => {
+    // はじめのほうには作り直した時刻が入ることがあるので、長さと、うしろのほうで見分ける
+    const face = data.length + ':' + data.slice(-20000);
+    const mark = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, face, Utilities.Charset.UTF_8)).slice(0, 10);
+    if (got.includes(mark)) return;
+    const t = stamped_(data) || (times.length === photos.length ? times[i] : 0);
+    const [type, tail] = kindOf_(data);
+    const { id } = JOBS_.savePhoto({ name: clock_((t || seconds_()) * 1000, 'yyyy-MM-dd HHmm') + tail, type: type, data: data });
+    note_([seconds_(), 'photo', id].concat(t || []));
+    got.push(mark);
+    box.setProperty('got', got.slice(-400).join(' '));
+    fresh += 1;
+  });
+  return fresh > 0 ? fresh + '枚を受け取りました' : '新しい写真はありませんでした';
+}
+
+/**
+ * 休憩が終わる時刻まで待って、知らせる。1回の実行は6分までなので、続きは自分をもう一度呼んで任せる。
+ * 休憩をやめたり、取り直したりしていれば、そこで終わる
+ */
+function wait_(until) {
+  const box = PropertiesService.getScriptProperties();
+  const read = (name) => JSON.parse(box.getProperty(name) || '{}');
+  if (read('bell').until !== until) return 'もう知らせません';
+  const left = until - Date.now();
+  if (left > 0) Utilities.sleep(Math.min(left, NAP));
+  const bell = read('bell');
+  if (bell.until !== until || read('study').back !== until) return 'もう知らせません';
+  if (left > NAP) {
+    try {
+      UrlFetchApp.fetch(bell.self + '?p=' + phoneKey_() + '&wait=' + until, { muteHttpExceptions: true });
+    } catch (x) {
+      // 返事を待てるのは60秒まで。呼んだ先は、そのまま動いている
+    }
+    return '続きを任せました';
+  }
+  box.deleteProperty('bell');
+  box.setProperty('rang', JSON.stringify({ at: seconds_(), codes: ring_(bell.posts) }));
+  return '知らせました';
+}
+/** 知らせを送る。中身は空で、文は受け取った画面が決める。返すのは、届け先ごとの返事の番号 */
+const ring_ = (posts) =>
+  UrlFetchApp.fetchAll(posts.map(({ url, auth }) => ({ url: url, method: 'post', payload: '', headers: { Authorization: auth, TTL: '3600', Urgency: 'high' }, muteHttpExceptions: true }))).map((r) => r.getResponseCode());
+/** 1回に待つ長さ */
+const NAP = 4 * 60 * 1000;
