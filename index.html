@@ -31,11 +31,13 @@ body { position: fixed; inset: 0; height: auto; }
   html, body { height: 100vh; overflow: hidden; }
   body { position: static; }
   @media (orientation: portrait) { html, body { height: min(100vh, 100dvh + env(safe-area-inset-top, 0px) * 10); } }
+  #edge { position: fixed; top: 0; left: 0; right: 0; z-index: 2147483647; height: 12px; background: #000; pointer-events: none; }
 }
 </style>
 </head>
 <body>
 <noscript>このページを使うには、JavaScriptをオンにしてください。</noscript>
+<div id="edge" aria-hidden="true"></div>
 <div id="root"></div>
 <script src="app.fecaa8d4f61b.js" defer></script>
 </body>
