@@ -2,11 +2,11 @@
  * 圏外でも開けるように、ページの部品を端末に置いておく。予定や記録は、ここでは扱わない。
  * 版と、置いておくファイルの名前は、組み立てるときに scripts/web.py が書き込む。
  */
-const APP = 'hitohi-aac8de71db67';
+const APP = 'hitohi-c1526c6f3491';
 /** 町名と駅名。地方ごとに、使った分だけを置く */
 const GEO = 'hitohi-geo-cd2bbb4b46a7';
 /** はじめのものは、画面のプログラム */
-const FILES = ["app.1ef944378f5f.js", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
+const FILES = ["app.b9d27ecc28c7.js", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 const PAGE = './';
 const HOME = new URL(self.registration.scope).pathname;
 /** 同じ github.io に置いたほかのアプリの分も一覧に出てくるので、名前で見分ける */
